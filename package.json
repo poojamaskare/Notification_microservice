@@ -1,0 +1,21 @@
+{
+  "name": "microservices-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Event-driven User & Notification platform (NestJS + NATS JetStream + PostgreSQL + Next.js)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:packages": "npm run build -w @platform/contracts && npm run build -w @platform/common",
+    "build": "npm run build:packages && npm run build -w user-service && npm run build -w notification-service && npm run build -w api-gateway",
+    "test": "npm run test -w user-service && npm run test -w notification-service && npm run test -w api-gateway",
+    "test:e2e": "node scripts/e2e.mjs",
+    "up": "docker compose up --build",
+    "down": "docker compose down -v"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

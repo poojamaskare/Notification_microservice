@@ -1,0 +1,230 @@
+# Full local stack: `cp .env.example .env && docker compose up --build`
+#
+# Startup ordering is expressed with healthchecks, but the services do not rely
+# on it: each retries its Postgres and NATS connections with backoff, so any
+# start order eventually converges.
+
+name: microservices-platform
+
+services:
+  # --- Infrastructure -------------------------------------------------------
+
+  user-db:
+    image: postgres:16-alpine
+    container_name: platform-user-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${USER_DB_NAME}
+    ports:
+      - '${USER_DB_PORT:-5433}:5432'
+    volumes:
+      - user-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${USER_DB_NAME}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [platform]
+
+  notification-db:
+    image: postgres:16-alpine
+    container_name: platform-notification-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${NOTIFICATION_DB_NAME}
+    ports:
+      - '${NOTIFICATION_DB_PORT:-5434}:5432'
+    volumes:
+      - notification-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${NOTIFICATION_DB_NAME}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [platform]
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: platform-nats
+    restart: unless-stopped
+    # Credentials and subject permissions come from the mounted config.
+    command: ['-c', '/etc/nats/nats.conf']
+    environment:
+      NATS_USER_SERVICE_USER: ${NATS_USER_SERVICE_USER}
+      NATS_USER_SERVICE_PASSWORD: ${NATS_USER_SERVICE_PASSWORD}
+      NATS_NOTIFICATION_SERVICE_USER: ${NATS_NOTIFICATION_SERVICE_USER}
+      NATS_NOTIFICATION_SERVICE_PASSWORD: ${NATS_NOTIFICATION_SERVICE_PASSWORD}
+      NATS_MONITOR_USER: ${NATS_MONITOR_USER}
+      NATS_MONITOR_PASSWORD: ${NATS_MONITOR_PASSWORD}
+    ports:
+      - '4222:4222' # client
+      - '8222:8222' # monitoring (/varz, /jsz)
+    volumes:
+      - ./infrastructure/nats/nats.conf:/etc/nats/nats.conf:ro
+      - nats-data:/data # JetStream file store — events survive a restart
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:8222/healthz']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [platform]
+
+  # Local SMTP server: accepts real mail over the real protocol and shows it in
+  # a web UI, so the delivery path is exercised without an external account.
+  # Point SMTP_HOST at a real provider in .env to deliver to a real inbox.
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: platform-mailpit
+    restart: unless-stopped
+    ports:
+      - '8025:8025' # web UI — the delivered emails
+      - '1025:1025' # SMTP
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:8025']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [platform]
+
+  # --- Backend services -----------------------------------------------------
+
+  user-service:
+    build:
+      context: .
+      dockerfile: apps/user-service/Dockerfile
+    container_name: platform-user-service
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: 4001
+      USER_DATABASE_URL: ${USER_DATABASE_URL}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      NATS_URL: ${NATS_URL}
+      NATS_USER_SERVICE_USER: ${NATS_USER_SERVICE_USER}
+      NATS_USER_SERVICE_PASSWORD: ${NATS_USER_SERVICE_PASSWORD}
+      NATS_STREAM: ${NATS_STREAM:-EVENTS}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      ADMIN_NAME: ${ADMIN_NAME}
+    depends_on:
+      user-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:4001/health/live']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [platform]
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: apps/notification-service/Dockerfile
+    container_name: platform-notification-service
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: 4002
+      NOTIFICATION_DATABASE_URL: ${NOTIFICATION_DATABASE_URL}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      NATS_URL: ${NATS_URL}
+      NATS_NOTIFICATION_SERVICE_USER: ${NATS_NOTIFICATION_SERVICE_USER}
+      NATS_NOTIFICATION_SERVICE_PASSWORD: ${NATS_NOTIFICATION_SERVICE_PASSWORD}
+      NATS_STREAM: ${NATS_STREAM:-EVENTS}
+      NATS_DURABLE_CONSUMER: ${NATS_DURABLE_CONSUMER:-notification-service}
+      # Transport: 'smtp' sends real mail, 'mock' simulates failures.
+      NOTIFICATION_PROVIDER: ${NOTIFICATION_PROVIDER:-smtp}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_SECURE: ${SMTP_SECURE:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-Platform <no-reply@platform.local>}
+      # Delivery behaviour — tune these to demonstrate retries and failures.
+      MOCK_NOTIFICATION_FAILURE_RATE: ${MOCK_NOTIFICATION_FAILURE_RATE:-0}
+      MOCK_NOTIFICATION_TIMEOUT_RATE: ${MOCK_NOTIFICATION_TIMEOUT_RATE:-0}
+      MOCK_NOTIFICATION_LATENCY_MS: ${MOCK_NOTIFICATION_LATENCY_MS:-100}
+      NOTIFICATION_MAX_ATTEMPTS: ${NOTIFICATION_MAX_ATTEMPTS:-3}
+      NOTIFICATION_RETRY_BASE_DELAY_MS: ${NOTIFICATION_RETRY_BASE_DELAY_MS:-2000}
+    depends_on:
+      notification-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      mailpit: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:4002/health/live']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [platform]
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: apps/api-gateway/Dockerfile
+    container_name: platform-api-gateway
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: 4000
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-1h}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      USER_SERVICE_URL: ${USER_SERVICE_URL}
+      NOTIFICATION_SERVICE_URL: ${NOTIFICATION_SERVICE_URL}
+      NATS_MONITORING_URL: http://nats:8222
+      FRONTEND_URL: ${FRONTEND_URL}
+      RATE_LIMIT_TTL_SECONDS: ${RATE_LIMIT_TTL_SECONDS:-60}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-120}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-10}
+    ports:
+      - '4000:4000'
+    depends_on:
+      user-service: { condition: service_started }
+      notification-service: { condition: service_started }
+    healthcheck:
+      test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:4000/api/system/health']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [platform]
+
+  # --- Frontend -------------------------------------------------------------
+
+  frontend:
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+      args:
+        # Baked in at build time: Next.js inlines NEXT_PUBLIC_* into the bundle.
+        # It is the browser-facing URL, so it must resolve from the host.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+        NEXT_PUBLIC_ENVIRONMENT: ${NEXT_PUBLIC_ENVIRONMENT:-development}
+    container_name: platform-frontend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    ports:
+      - '3000:3000'
+    depends_on:
+      api-gateway: { condition: service_started }
+    networks: [platform]
+
+volumes:
+  user-db-data:
+  notification-db-data:
+  nats-data:
+
+networks:
+  platform:
+    driver: bridge
